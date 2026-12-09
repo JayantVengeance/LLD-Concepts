@@ -1,0 +1,140 @@
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.Set;
+
+// Supported ways an app version can be rolled out to devices.
+enum TypeOfRollout {
+    BETA,       // Only specific allowlisted devices get the version
+    PERCENTAGE, // Deterministic percentage of devices (0 to 100) get the version
+    ALL         // All compatible devices get the version
+}
+
+// Encapsulates device identity and attributes needed for eligibility checks.
+class Device {
+    private final String deviceId;
+
+    public Device(String deviceId) {
+        this.deviceId = deviceId;
+    }
+
+    public String getDeviceId() {
+        return deviceId;
+    }
+}
+
+// Represents a specific release candidate or build of an app.
+class Version {
+    private final String versionId;
+
+    public Version(String versionId) {
+        this.versionId = versionId;
+    }
+
+    public String getVersionId() {
+        return versionId;
+    }
+}
+
+// Holds rollout policy parameters separately from Version build metadata.
+// Immutable after creation so rollout rules cannot be mutated mid-evaluation.
+class RolloutConfig {
+    private final TypeOfRollout type;
+    private final Set<String> betaDeviceIds;
+    private final double percentage;
+
+    public RolloutConfig(TypeOfRollout type, Set<String> betaDeviceIds, double percentage) {
+        this.type = type;
+        // Defensive copy prevents external callers from mutating the beta set after construction.
+        this.betaDeviceIds = betaDeviceIds == null ? Set.of() : Set.copyOf(betaDeviceIds);
+        this.percentage = percentage;
+    }
+
+    public TypeOfRollout getType() {
+        return type;
+    }
+
+    public Set<String> getBetaDeviceIds() {
+        return betaDeviceIds;
+    }
+
+    public double getPercentage() {
+        return percentage;
+    }
+}
+
+// Strategy interface: defines a common contract for evaluating rollout eligibility.
+// Adding a new rollout rule means adding a new class rather than growing if/else chains.
+interface RolloutStrategy {
+    boolean isEligible(Device device, Version version, RolloutConfig config);
+}
+
+// Beta rollout: eligible only if the device ID is explicitly present in the beta set.
+class BetaRolloutStrategy implements RolloutStrategy {
+    @Override
+    public boolean isEligible(Device device, Version version, RolloutConfig config) {
+        return config.getBetaDeviceIds().contains(device.getDeviceId());
+    }
+}
+
+// Percentage rollout: uses a deterministic hash bucket (0..99) instead of Math.random()
+// so the same device + version gets consistent eligibility across repeated checks.
+class PercentageRolloutStrategy implements RolloutStrategy {
+    @Override
+    public boolean isEligible(Device device, Version version, RolloutConfig config) {
+        double pct = config.getPercentage();
+        if (pct <= 0.0) return false;   // Short-circuit: 0% rollout admits nobody
+        if (pct >= 100.0) return true;   // Short-circuit: 100% rollout admits everyone
+
+        // Combine versionId and deviceId so different versions don't always pick identical buckets.
+        int bucket = hashBucket(version.getVersionId() + ":" + device.getDeviceId());
+        return bucket < pct;
+    }
+
+    private int hashBucket(String key) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] digest = md.digest(key.getBytes(StandardCharsets.UTF_8));
+            // Combine first two bytes into a non-negative integer and map into [0, 99].
+            int bucket = ((digest[0] & 0xFF) << 8) | (digest[1] & 0xFF);
+            return bucket % 100;
+        } catch (Exception e) {
+            // Fallback if SHA-256 is unavailable in a restricted runtime environment.
+            return Math.abs(key.hashCode()) % 100;
+        }
+    }
+}
+
+// Full rollout: every device is eligible under the rollout rule (OS/HW checks happen elsewhere).
+class AllDeviceRolloutStrategy implements RolloutStrategy {
+    @Override
+    public boolean isEligible(Device device, Version version, RolloutConfig config) {
+        return true;
+    }
+}
+
+// Factory: centralizes mapping TypeOfRollout -> concrete RolloutStrategy instance.
+// Kept stateless so strategy instances can be reused across devices and versions.
+class RolloutStrategyFactory {
+    public RolloutStrategy getRolloutStrategy(TypeOfRollout typeOfRollout) {
+        return switch (typeOfRollout) {
+            case BETA -> new BetaRolloutStrategy();
+            case PERCENTAGE -> new PercentageRolloutStrategy();
+            case ALL -> new AllDeviceRolloutStrategy();
+        };
+    }
+}
+
+public class Main {
+    public static void main(String[] args) {
+        RolloutStrategyFactory factory = new RolloutStrategyFactory();
+        Device d1 = new Device("dev-101");
+        Version v2 = new Version("v2.0");
+
+        // Configure a beta rollout containing dev-101.
+        RolloutConfig betaConfig = new RolloutConfig(TypeOfRollout.BETA, Set.of("dev-101"), 0.0);
+
+        // Resolve the strategy via factory, then evaluate eligibility for (d1, v2).
+        RolloutStrategy strategy = factory.getRolloutStrategy(betaConfig.getType());
+        System.out.println("Eligible: " + strategy.isEligible(d1, v2, betaConfig));
+    }
+}
