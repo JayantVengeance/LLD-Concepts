@@ -1,0 +1,519 @@
+https://www.interviewstop.com/InterviewPrep/InterviewExperiences/phonepe-machine-coding-round-lld-backend-developer-3-5-years?company=PhonePe&role=Software+Engineer+2
+
+SPEC
+/** Classes that I am thinking to implements
+ * 
+ * QuestionLibrary{
+     
+     List<Problem> problem;
+ }
+  * 
+  * 
+  * Contestant{
+      id;
+      Name;
+      Branch;
+      List<ProblemSolved> ProblemSolved;
+      TotalScore; for internal scoring for evaluating rank
+      Displayable score;
+  }
+   * 
+   * Problem{
+       id;
+       description;
+       tag;
+       difficultyLevel; enum
+       ListOfRelevantProblems ; top 10 problems Should be evaluated based on compatibility can use strategy pattern here also it should get triggered whenver a new problem is added or new problem is ProblemSolved
+       
+   }
+    * 
+    * 
+    * ProblemSolved{
+        id;
+        problemId;
+        contestantId;
+        TimeTaken;
+        ScoreGiven; StrategyPattern here
+        SolutionSubmitted;
+        
+    }
+ * 
+ * 
+ * Evaluation Round 1
+ * 
+ * Solid start—you already have the major domain entities (QuestionLibrary, Contestant, Problem, ProblemSolved) and spotted two places where Strategy makes sense (scoring and recommendation).
+
+Before we dive into code, put on your SDE-2 hat and think through these specific design questions on your schema:
+
+Duplicate solves & TotalScore: What happens if the same contestant submits solve() on the same problemId twice? Should they get scored twice or once, and how do you keep TotalScore and List<ProblemSolved> consistent?
+
+Problem stats (solvedCount and averageTimeTaken): Requirement #6 asks for how many users solved a problem and the average time taken. Where do you store or compute those stats—on Problem, inside QuestionLibrary, or computed dynamically from ProblemSolved records?
+
+Likes & getTopNProblems(tag): Requirement #9 asks for the top N most liked problems of a certain tag. Where does a problem's like count live, and how does a contestant/user like a problem?
+
+Recommendation trigger vs. lazy evaluation: You noted recomputing relevant problems whenever a new problem is added or solved. Think about the trade-off: if you have hundreds of problems and hundreds of contestants solving problems concurrently, is eager recomputation on every solve() cheaper or more expensive than computing/caching top K (5 for solve(), 10 for Problem) on demand or per tag?
+
+Filtering & sorting extensibility: Requirement #4 asks to filter by difficulty or tags and sort by score (extensible to other attributes). How do you plan to model filter and sort criteria so adding a new filter or sort field doesn't mean adding 10 overloaded fetchProblems(...) methods?
+
+Walk me through how you'd handle those five points—and feel free to adjust any fields on your classes as you explain.
+ * 
+ * 
+ * 
+ * 
+ * 
+ * 
+ * 
+ * 
+ * 
+ * 
+ * 
+ *  
+ Solid start—you already have the major domain entities (QuestionLibrary, Contestant, Problem, ProblemSolved) and spotted two places where Strategy makes sense (scoring and recommendation).
+
+Before we dive into code, put on your SDE-2 hat and think through these specific design questions on your schema:
+
+Duplicate solves & TotalScore: What happens if the same contestant submits solve() on the same problemId twice? Should they get scored twice or once, and how do you keep TotalScore and List<ProblemSolved> consistent?
+
+Problem stats (solvedCount and averageTimeTaken): Requirement #6 asks for how many users solved a problem and the average time taken. Where do you store or compute those stats—on Problem, inside QuestionLibrary, or computed dynamically from ProblemSolved records?
+
+Likes & getTopNProblems(tag): Requirement #9 asks for the top N most liked problems of a certain tag. Where does a problem's like count live, and how does a contestant/user like a problem?
+
+Recommendation trigger vs. lazy evaluation: You noted recomputing relevant problems whenever a new problem is added or solved. Think about the trade-off: if you have hundreds of problems and hundreds of contestants solving problems concurrently, is eager recomputation on every solve() cheaper or more expensive than computing/caching top K (5 for solve(), 10 for Problem) on demand or per tag?
+
+Filtering & sorting extensibility: Requirement #4 asks to filter by difficulty or tags and sort by score (extensible to other attributes). How do you plan to model filter and sort criteria so adding a new filter or sort field doesn't mean adding 10 overloaded fetchProblems(...) methods?
+
+Walk me through how you'd handle those five points—and feel free to adjust any fields on your classes as you explain.
+ */
+ 
+Here is how I would model those three pieces cleanly as an SDE-2 so the in-memory state stays consistent and easy to test.
+
+1. Modeling Likes & getTopNProblems(tag)
+Where likes live: Store a Set<String> likedByContestantIds (or an atomic counter + liked-set) inside Problem, and expose clean methods like likeProblem(contestantId, problemId) and getLikesCount().
+
+Why a Set<String> of contestant IDs? It naturally prevents one contestant from liking the same problem 50 times to inflate its rank, and likedByContestantIds.size() gives the exact like count in O(1).
+
+Fetching top N by tag: Filter problems matching the tag, sort descending by getLikesCount() (with a deterministic tie-breaker like problemId), and take limit(n).
+
+2. Handling Duplicate Solves & TotalScore
+Rule to enforce: A contestant should only earn points once per problemId (the first valid solve, or an improved submission if the problem explicitly allows re-attempts—first-solve-wins is the cleanest default in a 2-day hackathon).
+
+How to keep state consistent:
+
+Track Map<String, ProblemSolved> (keyed by problemId) on Contestant so checking whether a problem is already solved is O(1).
+
+When solve(contestantId, problemId, timeTaken, solution) runs, check if problemId is already solved by that contestant. If yes, reject or return a clear message without adding duplicate points or distorting averageTimeTaken.
+
+On a first-time solve: compute scoreGiven via ScoringStrategy, record the ProblemSolved entry, add scoreGiven to totalScore, and atomically update solvedCount and averageTimeTaken on Problem:
+
+newAvg
+=
+(
+oldAvg
+×
+oldCount
+)
++
+timeTaken
+oldCount
++
+1
+newAvg= 
+oldCount+1
+(oldAvg×oldCount)+timeTaken
+​
+ 
+3. Selecting the Leader in getLeader()
+What it returns: A summary/DTO (such as LeaderSummary with contestant name, department/branch, and total score) rather than exposing internal mutable contestant state.
+
+How to pick: Scan registered contestants and return the one with the highest totalScore (with a deterministic tie-breaker such as earlier last-solve timestamp or contestantId). If no contestants or no scores exist yet, handle gracefully (throw a domain exception or return an empty/default result).
+
+Want a clean Java skeleton with these exact rules wired up?
+
+Yes
+
+
+
+
+
+CODE
+import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Predicate;
+import java.util.stream.Collectors;
+
+public class PhonePeHackathonPlatformDemo {
+
+    // ==================== Enums & Domain Models ====================
+
+    public enum Difficulty {
+        EASY, MEDIUM, HARD
+    }
+
+    public static final class Problem {
+        private final String id;
+        private final String title;
+        private final String description;
+        private final String tag;
+        private final Difficulty difficulty;
+        private final int baseScore;
+        private final Set<String> likedByContestantIds = ConcurrentHashMap.newKeySet();
+
+        private int solvedCount = 0;
+        private double averageTimeTakenSeconds = 0.0;
+
+        public Problem(String id, String title, String description, String tag, Difficulty difficulty, int baseScore) {
+            if (baseScore <= 0) {
+                throw new IllegalArgumentException("Base score must be positive");
+            }
+            this.id = Objects.requireNonNull(id);
+            this.title = Objects.requireNonNull(title);
+            this.description = Objects.requireNonNull(description);
+            this.tag = Objects.requireNonNull(tag);
+            this.difficulty = Objects.requireNonNull(difficulty);
+            this.baseScore = baseScore;
+        }
+
+        public String getId() { return id; }
+        public String getTitle() { return title; }
+        public String getDescription() { return description; }
+        public String getTag() { return tag; }
+        public Difficulty getDifficulty() { return difficulty; }
+        public int getBaseScore() { return baseScore; }
+
+        public boolean addLike(String contestantId) {
+            return likedByContestantIds.add(Objects.requireNonNull(contestantId));
+        }
+
+        public int getLikesCount() {
+            return likedByContestantIds.size();
+        }
+
+        public synchronized void recordSolve(double timeTakenSeconds) {
+            if (timeTakenSeconds < 0) {
+                throw new IllegalArgumentException("Time taken cannot be negative");
+            }
+            double totalPreviousTime = this.averageTimeTakenSeconds * this.solvedCount;
+            this.solvedCount += 1;
+            this.averageTimeTakenSeconds = (totalPreviousTime + timeTakenSeconds) / this.solvedCount;
+        }
+
+        public synchronized int getSolvedCount() {
+            return solvedCount;
+        }
+
+        public synchronized double getAverageTimeTakenSeconds() {
+            return averageTimeTakenSeconds;
+        }
+    }
+
+    public static final class ProblemSolved {
+        private final String id;
+        private final String problemId;
+        private final String contestantId;
+        private final double timeTakenSeconds;
+        private final int scoreGiven;
+        private final String solutionSubmitted;
+
+        public ProblemSolved(
+                String id,
+                String problemId,
+                String contestantId,
+                double timeTakenSeconds,
+                int scoreGiven,
+                String solutionSubmitted
+        ) {
+            this.id = id;
+            this.problemId = problemId;
+            this.contestantId = contestantId;
+            this.timeTakenSeconds = timeTakenSeconds;
+            this.scoreGiven = scoreGiven;
+            this.solutionSubmitted = solutionSubmitted;
+        }
+
+        public String getId() { return id; }
+        public String getProblemId() { return problemId; }
+        public String getContestantId() { return contestantId; }
+        public double getTimeTakenSeconds() { return timeTakenSeconds; }
+        public int getScoreGiven() { return scoreGiven; }
+        public String getSolutionSubmitted() { return solutionSubmitted; }
+    }
+
+    public static final class Contestant {
+        private final String id;
+        private final String name;
+        private final String department;
+        private final Map<String, ProblemSolved> solvedByProblemId = new ConcurrentHashMap<>();
+        private final ReentrantLock lock = new ReentrantLock();
+        private int totalScore = 0;
+        private long lastSolveEpochMs = 0L;
+
+        public Contestant(String id, String name, String department) {
+            this.id = Objects.requireNonNull(id);
+            this.name = Objects.requireNonNull(name);
+            this.department = Objects.requireNonNull(department);
+        }
+
+        public String getId() { return id; }
+        public String getName() { return name; }
+        public String getDepartment() { return department; }
+        public ReentrantLock getLock() { return lock; }
+
+        public boolean hasSolved(String problemId) {
+            return solvedByProblemId.containsKey(problemId);
+        }
+
+        public void recordSolvedProblem(ProblemSolved submission) {
+            solvedByProblemId.put(submission.getProblemId(), submission);
+            this.totalScore += submission.getScoreGiven();
+            this.lastSolveEpochMs = System.currentTimeMillis();
+        }
+
+        public List<ProblemSolved> getSolvedProblems() {
+            return List.copyOf(solvedByProblemId.values());
+        }
+
+        public int getTotalScore() {
+            return totalScore;
+        }
+
+        public long getLastSolveEpochMs() {
+            return lastSolveEpochMs;
+        }
+    }
+
+    public record LeaderSummary(String contestantId, String name, String department, int totalScore) {}
+
+    public record SolveOutcome(ProblemSolved submission, List<Problem> recommendedProblems) {}
+
+    // ==================== Strategy Interfaces ====================
+
+    @FunctionalInterface
+    public interface ScoringStrategy {
+        int calculateScore(Problem problem, Contestant contestant, double timeTakenSeconds);
+    }
+
+    @FunctionalInterface
+    public interface RecommendationStrategy {
+        List<Problem> recommend(Problem solvedProblem, Contestant contestant, Collection<Problem> allProblems, int limit);
+    }
+
+    // Standard base-score strategy
+    public static class BaseScoreStrategy implements ScoringStrategy {
+        @Override
+        public int calculateScore(Problem problem, Contestant contestant, double timeTakenSeconds) {
+            return problem.getBaseScore();
+        }
+    }
+
+    // Bonus points for faster solves (never drops below base score)
+    public static class SpeedBonusScoringStrategy implements ScoringStrategy {
+        private final double targetSeconds;
+        private final int maxBonus;
+
+        public SpeedBonusScoringStrategy(double targetSeconds, int maxBonus) {
+            this.targetSeconds = targetSeconds;
+            this.maxBonus = maxBonus;
+        }
+
+        @Override
+        public int calculateScore(Problem problem, Contestant contestant, double timeTakenSeconds) {
+            if (timeTakenSeconds >= targetSeconds) {
+                return problem.getBaseScore();
+            }
+            double ratio = (targetSeconds - timeTakenSeconds) / targetSeconds;
+            int bonus = (int) Math.round(ratio * maxBonus);
+            return problem.getBaseScore() + Math.max(0, bonus);
+        }
+    }
+
+    // Recommends unsolved problems matching tag, prioritizing likes and solve count
+    public static class TagAndPopularityRecommendationStrategy implements RecommendationStrategy {
+        @Override
+        public List<Problem> recommend(Problem solvedProblem, Contestant contestant, Collection<Problem> allProblems, int limit) {
+            return allProblems.stream()
+                    .filter(p -> !p.getId().equals(solvedProblem.getId()))
+                    .filter(p -> !contestant.hasSolved(p.getId()))
+                    .sorted(Comparator
+                            .comparing((Problem p) -> p.getTag().equalsIgnoreCase(solvedProblem.getTag())).reversed()
+                            .thenComparingInt(Problem::getLikesCount).reversed()
+                            .thenComparingInt(Problem::getSolvedCount).reversed()
+                            .thenComparing(Problem::getId))
+                    .limit(limit)
+                    .toList();
+        }
+    }
+
+    // ==================== In-Memory Repository & Service ====================
+
+    public static class HackathonService {
+        private final Map<String, Problem> problems = new ConcurrentHashMap<>();
+        private final Map<String, Contestant> contestants = new ConcurrentHashMap<>();
+
+        private ScoringStrategy scoringStrategy;
+        private RecommendationStrategy recommendationStrategy;
+
+        public HackathonService(ScoringStrategy scoringStrategy, RecommendationStrategy recommendationStrategy) {
+            this.scoringStrategy = Objects.requireNonNull(scoringStrategy);
+            this.recommendationStrategy = Objects.requireNonNull(recommendationStrategy);
+        }
+
+        public void setScoringStrategy(ScoringStrategy scoringStrategy) {
+            this.scoringStrategy = Objects.requireNonNull(scoringStrategy);
+        }
+
+        public void setRecommendationStrategy(RecommendationStrategy recommendationStrategy) {
+            this.recommendationStrategy = Objects.requireNonNull(recommendationStrategy);
+        }
+
+        // 1. Register a problem
+        public Problem addProblem(Problem problem) {
+            Objects.requireNonNull(problem, "Problem cannot be null");
+            if (problems.putIfAbsent(problem.getId(), problem) != null) {
+                throw new IllegalArgumentException("Problem already exists: " + problem.getId());
+            }
+            return problem;
+        }
+
+        // 2. Register a contestant
+        public Contestant addUser(Contestant contestant) {
+            Objects.requireNonNull(contestant, "Contestant cannot be null");
+            if (contestants.putIfAbsent(contestant.getId(), contestant) != null) {
+                throw new IllegalArgumentException("Contestant already exists: " + contestant.getId());
+            }
+            return contestant;
+        }
+
+        // Like a problem (idempotent per contestant)
+        public boolean likeProblem(String contestantId, String problemId) {
+            getContestantOrThrow(contestantId);
+            Problem problem = getProblemOrThrow(problemId);
+            return problem.addLike(contestantId);
+        }
+
+        // 3. Fetch problems with composable filters and comparator
+        public List<Problem> fetchProblems(Predicate<Problem> filter, Comparator<Problem> comparator) {
+            Predicate<Problem> effectiveFilter = filter == null ? p -> true : filter;
+            Comparator<Problem> effectiveComparator = comparator == null
+                    ? Comparator.comparingInt(Problem::getBaseScore).reversed().thenComparing(Problem::getId)
+                    : comparator;
+
+            return problems.values().stream()
+                    .filter(effectiveFilter)
+                    .sorted(effectiveComparator)
+                    .collect(Collectors.toList());
+        }
+
+        // 4. Solve a problem + return top 5 recommended problems
+        public SolveOutcome solve(String contestantId, String problemId, double timeTakenSeconds, String solutionSubmitted) {
+            Contestant contestant = getContestantOrThrow(contestantId);
+            Problem problem = getProblemOrThrow(problemId);
+
+            contestant.getLock().lock();
+            try {
+                if (contestant.hasSolved(problemId)) {
+                    throw new IllegalStateException("Contestant " + contestantId + " has already solved problem " + problemId);
+                }
+
+                int scoreAwarded = scoringStrategy.calculateScore(problem, contestant, timeTakenSeconds);
+                ProblemSolved record = new ProblemSolved(
+                        UUID.randomUUID().toString(),
+                        problemId,
+                        contestantId,
+                        timeTakenSeconds,
+                        scoreAwarded,
+                        solutionSubmitted
+                );
+
+                problem.recordSolve(timeTakenSeconds);
+                contestant.recordSolvedProblem(record);
+
+                List<Problem> recommendations = recommendationStrategy.recommend(
+                        problem, contestant, problems.values(), 5
+                );
+                return new SolveOutcome(record, recommendations);
+            } finally {
+                contestant.getLock().unlock();
+            }
+        }
+
+        // 5. Fetch solved problems for a contestant
+        public List<ProblemSolved> fetchSolvedProblems(String contestantId) {
+            return getContestantOrThrow(contestantId).getSolvedProblems();
+        }
+
+        // 6. Return current leader
+        public Optional<LeaderSummary> getLeader() {
+            return contestants.values().stream()
+                    .max(Comparator
+                            .comparingInt(Contestant::getTotalScore)
+                            .thenComparing(Contestant::getLastSolveEpochMs, Comparator.reverseOrder())
+                            .thenComparing(Contestant::getId, Comparator.reverseOrder()))
+                    .map(c -> new LeaderSummary(c.getId(), c.getName(), c.getDepartment(), c.getTotalScore()));
+        }
+
+        // 7. Top N most liked problems for a given tag
+        public List<Problem> getTopNProblems(String tag, int n) {
+            if (n <= 0) {
+                throw new IllegalArgumentException("n must be positive");
+            }
+            return problems.values().stream()
+                    .filter(p -> p.getTag().equalsIgnoreCase(tag))
+                    .sorted(Comparator
+                            .comparingInt(Problem::getLikesCount).reversed()
+                            .thenComparingInt(Problem::getBaseScore).reversed()
+                            .thenComparing(Problem::getId))
+                    .limit(n)
+                    .toList();
+        }
+
+        private Problem getProblemOrThrow(String problemId) {
+            Problem p = problems.get(problemId);
+            if (p == null) throw new IllegalArgumentException("Problem not found: " + problemId);
+            return p;
+        }
+
+        private Contestant getContestantOrThrow(String contestantId) {
+            Contestant c = contestants.get(contestantId);
+            if (c == null) throw new IllegalArgumentException("Contestant not found: " + contestantId);
+            return c;
+        }
+    }
+
+    // ==================== Sample Runner ====================
+
+    public static void main(String[] args) {
+        HackathonService service = new HackathonService(
+                new SpeedBonusScoringStrategy(600.0, 20),
+                new TagAndPopularityRecommendationStrategy()
+        );
+
+        service.addUser(new Contestant("u-1", "Aarav", "Payments Core"));
+        service.addUser(new Contestant("u-2", "Diya", "Risk & Fraud"));
+
+        service.addProblem(new Problem("p-1", "LRU Ledger Cache", "Design bounded cache", "dsa", Difficulty.MEDIUM, 100));
+        service.addProblem(new Problem("p-2", "Idempotent Retry", "Handle duplicate retries", "distributed", Difficulty.HARD, 150));
+        service.addProblem(new Problem("p-3", "Sliding Window Rate Limit", "Rate limit requests", "dsa", Difficulty.MEDIUM, 120));
+
+        service.likeProblem("u-1", "p-3");
+        service.likeProblem("u-2", "p-3");
+        service.likeProblem("u-2", "p-1");
+
+        System.out.println("DSA problems sorted by score desc:");
+        service.fetchProblems(
+                p -> "dsa".equalsIgnoreCase(p.getTag()),
+                Comparator.comparingInt(Problem::getBaseScore).reversed()
+        ).forEach(p -> System.out.println("  " + p.getId() + " (" + p.getBaseScore() + ")"));
+
+        SolveOutcome outcome = service.solve("u-1", "p-1", 240.0, "class Solution {}");
+        System.out.println("u-1 earned score: " + outcome.submission().getScoreGiven());
+        System.out.println("Recommended next problems: " + outcome.recommendedProblems().stream().map(Problem::getId).toList());
+        System.out.println("p-1 solvedCount=" + service.fetchProblems(p -> p.getId().equals("p-1"), null).get(0).getSolvedCount()
+                + ", avgTime=" + service.fetchProblems(p -> p.getId().equals("p-1"), null).get(0).getAverageTimeTakenSeconds());
+
+        System.out.println("Current leader: " + service.getLeader().orElse(null));
+        System.out.println("Top 2 DSA problems by likes: " + service.getTopNProblems("dsa", 2).stream().map(Problem::getId).toList());
+    }
+}
+
+
