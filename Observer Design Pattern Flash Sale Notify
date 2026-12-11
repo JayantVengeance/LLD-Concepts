@@ -1,0 +1,169 @@
+Problem Statement
+Build a price-alert system for an e-commerce catalog where items have a current price and users/subscribers can register for price-drop alerts on specific items. Whenever an item's price drops below its previous recorded price, all active subscribers for that item should receive an alert with the item name and new price. Users can also unsubscribe from alerts.
+
+When tackling an LLD problem like Flash Sale / Price Drop Alerts, break your thinking into clear stages before writing classes or wiring main.
+1.Read the commands and state changes:Map every input command (ADD_ITEM, SUBSCRIBE, UNSUBSCRIBE, UPDATE_PRICE, EXIT) to what state exists and what must change.
+Identify nouns (items, subscribers) and verbs (registering an item, adding/removing a listener, changing price).
+
+2.Spot the core trigger and rule:Find the exact condition that causes side effects. Here, UPDATE_PRICE should only notify subscribers when the new price is strictly lower than the previous price—price increases or equal prices update the recorded price without firing alerts.
+
+3.Separate subject state from observer behavior:Decide what Item owns (its ID, title, current price, and list of interested observers) versus what a subscriber/listener owns (its own identity/delivery logic).
+Keep Item focused on tracking state and notifying listeners, not formatting user messages.
+
+4.Define the listener contract and data passed:Ask what a listener needs to react when the trigger happens. Pass only the event details needed (such as item name and new price) so the listener can combine them with its own fields (such as subscriber name).
+
+
+5.Place lookup and orchestration in a coordinator:Decide where IDs/names are resolved (itemId to item, subscriberName to subscriber) so main stays a thin input parser and domain objects stay clean.
+
+6.Check edge cases before coding:Think through duplicates (subscribing twice to the same item), missing IDs (subscribing or updating an unknown item), unsubscribing someone who isn't subscribed, and mutating the subscriber list while notifying.
+
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.StringTokenizer;
+
+public class Main {
+
+    interface PriceDropObserver {
+        void onPriceDrop(String itemName, int newPrice);
+    }
+
+    static class UserSubscriber implements PriceDropObserver {
+        private final String name;
+
+        UserSubscriber(String name) {
+            this.name = name;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        @Override
+        public void onPriceDrop(String itemName, int newPrice) {
+            System.out.println("Alert for " + name + ": " + itemName + " dropped to " + newPrice);
+        }
+    }
+
+    static class Item {
+        private final String itemId;
+        private final String title;
+        private int price;
+        private final List<PriceDropObserver> observers = new ArrayList<>();
+
+        Item(String itemId, String title, int price) {
+            this.itemId = itemId;
+            this.title = title;
+            this.price = price;
+        }
+
+        public String getItemId() {
+            return itemId;
+        }
+
+        public String getTitle() {
+            return title;
+        }
+
+        public void subscribe(PriceDropObserver observer) {
+            if (!observers.contains(observer)) {
+                observers.add(observer);
+            }
+        }
+
+        public void unsubscribe(PriceDropObserver observer) {
+            observers.remove(observer);
+        }
+
+        public void updatePrice(int newPrice) {
+            boolean isPriceDrop = newPrice < this.price;
+            this.price = newPrice;
+
+            if (isPriceDrop) {
+                notifyObservers();
+            }
+        }
+
+        private void notifyObservers() {
+            for (PriceDropObserver observer : new ArrayList<>(observers)) {
+                observer.onPriceDrop(this.title, this.price);
+            }
+        }
+    }
+
+    static class CatalogService {
+        private final Map<String, Item> items = new HashMap<>();
+        private final Map<String, UserSubscriber> users = new HashMap<>();
+
+        public void addItem(String itemId, String title, int price) {
+            items.put(itemId, new Item(itemId, title, price));
+        }
+
+        public void subscribe(String userName, String itemId) {
+            Item item = items.get(itemId);
+            if (item == null) return;
+            UserSubscriber user = users.computeIfAbsent(userName, UserSubscriber::new);
+            item.subscribe(user);
+        }
+
+        public void unsubscribe(String userName, String itemId) {
+            Item item = items.get(itemId);
+            UserSubscriber user = users.get(userName);
+            if (item != null && user != null) {
+                item.unsubscribe(user);
+            }
+        }
+
+        public void updatePrice(String itemId, int newPrice) {
+            Item item = items.get(itemId);
+            if (item != null) {
+                item.updatePrice(newPrice);
+            }
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        BufferedReader br = new BufferedReader(new InputStreamReader(System.in));
+        CatalogService catalogService = new CatalogService();
+        String line;
+
+        while ((line = br.readLine()) != null) {
+            line = line.trim();
+            if (line.isEmpty()) continue;
+
+            StringTokenizer st = new StringTokenizer(line);
+            String command = st.nextToken();
+
+            switch (command) {
+                case "ADD_ITEM" -> {
+                    String itemId = st.nextToken();
+                    String name = st.nextToken();
+                    int price = Integer.parseInt(st.nextToken());
+                    catalogService.addItem(itemId, name, price);
+                }
+                case "SUBSCRIBE" -> {
+                    String subscriberName = st.nextToken();
+                    String itemId = st.nextToken();
+                    catalogService.subscribe(subscriberName, itemId);
+                }
+                case "UNSUBSCRIBE" -> {
+                    String subscriberName = st.nextToken();
+                    String itemId = st.nextToken();
+                    catalogService.unsubscribe(subscriberName, itemId);
+                }
+                case "UPDATE_PRICE" -> {
+                    String itemId = st.nextToken();
+                    int newPrice = Integer.parseInt(st.nextToken());
+                    catalogService.updatePrice(itemId, newPrice);
+                }
+                case "EXIT" -> {
+                    return;
+                }
+                default -> System.out.println("Unknown command: " + command);
+            }
+        }
+    }
+}
