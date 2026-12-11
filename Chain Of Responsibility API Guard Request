@@ -1,0 +1,230 @@
+Problem Statement
+Build an incoming API request processing pipeline where each request passes through a sequence of guard handlers (AUTH, RATE_LIMIT, PAYLOAD) in order. Each handler checks its own rule on the request: if a handler rejects the request, processing stops immediately and records a block message for that handler; if all configured handlers pass, the request is accepted and routed to the API handler.
+
+
+For Chain of Responsibility problems like the API Request Guard Pipeline, use this mental model: think of a linked pipeline of independent checkpoints where each link decides "pass forward or stop here."
+
+1. Core Mental Model: The Checkpoint Relay
+Each handler owns one check: A handler doesn't need to know the whole pipeline—it only checks its own rule (AUTH, RATE_LIMIT, PAYLOAD).
+Two possible exits at every node:
+Reject (return BLOCKED): Stop the relay right here and report which guard blocked the request.
+Approve (next.handle(...)): Hand off to next if one exists; if next is null (end of chain), the request is ACCEPTED.
+Order is configuration, not hardcoded logic: Reordering AUTH RATE_LIMIT PAYLOAD into RATE_LIMIT AUTH PAYLOAD changes chain wiring (setNext(...)), not the rules inside each handler.
+
+2. How to Approach It Step by Step
+Identify the passing object (Request / Context): Group the inputs that travel down the chain into a single object (like ApiRequest) so handlers don't juggle long parameter lists.
+Design the base handler contract: Put the shared next pointer, setNext(...) linker, and the handle(...) flow (check -> if fail stop -> else forward -> else accept) in one base class/interface.
+Isolate each rule in its own subclass: Give each concrete guard its own validation logic (isValid(...)) and identifier (AUTH, RATE_LIMIT, PAYLOAD) so adding or removing a guard is local.
+Build the chain in a coordinator (RequestPipeline): Convert ordered command tokens into linked nodes (head -> h2 -> h3) and keep main strictly focused on parsing input and printing results.
+Check chain edge cases: Trace an empty chain (head == null), a single-handler chain, failing on the first vs. last handler, and unknown handler names.
+
+3. When Chain of Responsibility Fits vs. Doesn't
+Fits well: Sequential filters, middleware, approval tiers, or validation steps where order matters and early exit happens on failure/handling.
+Poor fit: Independent rules that must all run to collect every error at once, or a fixed single choice where no chaining/forwarding occurs (that's closer to Strategy).
+
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.StringTokenizer;
+
+// Main entry class required by Java so `public static void main` can run.
+public class Main {
+
+    // Immutable data carrier holding the incoming request and its check statuses.
+    // `static` means `ApiRequest` belongs to `Main` rather than needing an outer `Main` instance.
+    static class ApiRequest {
+        private final String requestId;
+        private final String authStatus;
+        private final String rateStatus;
+        private final String payloadStatus;
+
+        // Constructor: `this.field` refers to the instance variable; parameter names match for clarity.
+        ApiRequest(String requestId, String authStatus, String rateStatus, String payloadStatus) {
+            this.requestId = requestId;
+            this.authStatus = authStatus;
+            this.rateStatus = rateStatus;
+            this.payloadStatus = payloadStatus;
+        }
+
+        // Getters expose read-only access to the private fields.
+        public String getRequestId() {
+            return requestId;
+        }
+
+        public String getAuthStatus() {
+            return authStatus;
+        }
+
+        public String getRateStatus() {
+            return rateStatus;
+        }
+
+        public String getPayloadStatus() {
+            return payloadStatus;
+        }
+    }
+
+    // Base handler in the Chain of Responsibility.
+    // `abstract` means you cannot instantiate `GuardHandler` directly—subclasses supply the rule.
+    static abstract class GuardHandler {
+        private final String handlerName; // Label used in block messages, e.g., "AUTH".
+        private GuardHandler next;         // Reference to the next handler in the chain.
+
+        // Constructor called by subclasses via `super(...)` to set this handler's name.
+        GuardHandler(String handlerName) {
+            this.handlerName = handlerName;
+        }
+
+        // Links the next handler after `this` and returns `next` so chaining can advance cleanly.
+        public GuardHandler setNext(GuardHandler next) {
+            this.next = next;
+            return next;
+        }
+
+        // Template flow for handling a request at this node:
+        // 1. Check this handler's rule (`isValid`).
+        // 2. If invalid, stop immediately and return BLOCKED.
+        // 3. If valid and there is a `next` handler, pass the request forward.
+        // 4. If at the end of the chain and still valid, return ACCEPTED.
+        public String handle(ApiRequest request) {
+            if (!isValid(request)) {
+                return request.getRequestId() + ": BLOCKED at " + handlerName;
+            }
+            if (next != null) {
+                return next.handle(request);
+            }
+            return request.getRequestId() + ": ACCEPTED";
+        }
+
+        // `protected` lets subclasses in this package/hierarchy implement their specific rule
+        // while keeping the method hidden from unrelated callers.
+        protected abstract boolean isValid(ApiRequest request);
+    }
+
+    // Concrete handler #1: checks authentication status.
+    static class AuthGuardHandler extends GuardHandler {
+        AuthGuardHandler() {
+            // `super("AUTH")` invokes `GuardHandler(String handlerName)` so `handlerName` is `"AUTH"`.
+            super("AUTH");
+        }
+
+        // `@Override` tells the compiler we are intentionally implementing `GuardHandler.isValid`.
+        // Calling `"VALID".equals(...)` avoids a NullPointerException if `getAuthStatus()` is null.
+        @Override
+        protected boolean isValid(ApiRequest request) {
+            return "VALID".equals(request.getAuthStatus());
+        }
+    }
+
+    // Concrete handler #2: checks rate-limit status.
+    static class RateLimitGuardHandler extends GuardHandler {
+        RateLimitGuardHandler() {
+            // Passes `"RATE_LIMIT"` up to the `GuardHandler` constructor.
+            super("RATE_LIMIT");
+        }
+
+        @Override
+        protected boolean isValid(ApiRequest request) {
+            return "OK".equals(request.getRateStatus());
+        }
+    }
+
+    // Concrete handler #3: checks payload validity status.
+    static class PayloadGuardHandler extends GuardHandler {
+        PayloadGuardHandler() {
+            // Passes `"PAYLOAD"` up to the `GuardHandler` constructor.
+            super("PAYLOAD");
+        }
+
+        @Override
+        protected boolean isValid(ApiRequest request) {
+            return "VALID".equals(request.getPayloadStatus());
+        }
+    }
+
+    // Coordinator class that builds the linked chain from command names and starts processing.
+    static class RequestPipeline {
+        // `head` is the first handler in the chain (entry point for every request).
+        private GuardHandler head;
+
+        // Rebuilds the chain in the exact order given by `SET_PIPELINE`.
+        public void configure(List<String> handlerNames) {
+            head = null;
+            GuardHandler current = null; // Tracks the last node added so we can attach `.setNext(...)`.
+
+            for (String name : handlerNames) {
+                GuardHandler created = createHandler(name);
+                if (created == null) continue; // Ignores unknown handler names safely.
+
+                if (head == null) {
+                    // First valid handler becomes both the start (`head`) and current tail (`current`).
+                    head = created;
+                    current = created;
+                } else {
+                    // Attach `created` after `current`, then move `current` forward to the new tail.
+                    current = current.setNext(created);
+                }
+            }
+        }
+
+        // Sends a request into the start of the chain.
+        // If no handlers were configured (`head == null`), the request passes with no blocks.
+        public String process(ApiRequest request) {
+            if (head == null) {
+                return request.getRequestId() + ": ACCEPTED";
+            }
+            return head.handle(request);
+        }
+
+        // Factory helper that maps a string token from input to a concrete `GuardHandler` instance.
+        private GuardHandler createHandler(String name) {
+            return switch (name) {
+                case "AUTH" -> new AuthGuardHandler();
+                case "RATE_LIMIT" -> new RateLimitGuardHandler();
+                case "PAYLOAD" -> new PayloadGuardHandler();
+                default -> null;
+            };
+        }
+    }
+
+    // Reads commands from standard input and delegates work to `RequestPipeline`.
+    public static void main(String[] args) throws Exception {
+        BufferedReader br = new BufferedReader(new InputStreamReader(System.in));
+        RequestPipeline pipeline = new RequestPipeline();
+        String line;
+
+        while ((line = br.readLine()) != null) {
+            line = line.trim();
+            if (line.isEmpty()) continue; // Skip blank lines.
+
+            StringTokenizer st = new StringTokenizer(line);
+            String command = st.nextToken();
+
+            switch (command) {
+                // Reads remaining tokens (e.g., AUTH RATE_LIMIT PAYLOAD) and builds the chain.
+                case "SET_PIPELINE" -> {
+                    List<String> order = new ArrayList<>();
+                    while (st.hasMoreTokens()) {
+                        order.add(st.nextToken());
+                    }
+                    pipeline.configure(order);
+                }
+                // Parses one request's fields, runs it through the pipeline, and prints the outcome.
+                case "PROCESS_REQUEST" -> {
+                    String requestId = st.nextToken();
+                    String authStatus = st.nextToken();
+                    String rateStatus = st.nextToken();
+                    String payloadStatus = st.nextToken();
+                    ApiRequest request = new ApiRequest(requestId, authStatus, rateStatus, payloadStatus);
+                    System.out.println(pipeline.process(request));
+                }
+                // Terminates the program cleanly.
+                case "EXIT" -> {
+                    return;
+                }
+                default -> System.out.println("Unknown command: " + command);
+            }
+        }
+    }
+}
